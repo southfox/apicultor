@@ -41,6 +41,7 @@ jobs:
   test:
     name: Tests
     needs: pull-request
+    if: ${{ !cancelled() && github.event.deleted != true }}
     uses: ./.github/workflows/flutter-tests.yml
     with:
       pr-number: ${{ needs.pull-request.outputs.number }}
