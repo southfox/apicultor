@@ -54,19 +54,11 @@ class ApiaryHomePage extends StatefulWidget {
 }
 
 class _ApiaryHomePageState extends State<ApiaryHomePage> {
-  late Future<List<Apiary>> _apiaries;
-  int? _selectedApiaryId;
+  late final Stream<List<Apiary>> _apiaries =
+      widget.repository.watchApiaries();
+  String? _selectedApiaryId;
   DateTime? _inspectionStartedAt;
   Hive? _activeHive;
-
-  @override
-  void initState() {
-    super.initState();
-    _apiaries = widget.repository.listApiaries();
-  }
-
-  void _reload() =>
-      setState(() => _apiaries = widget.repository.listApiaries());
 
   Future<void> _addApiary() async {
     final name = await _askForText(
@@ -76,13 +68,10 @@ class _ApiaryHomePageState extends State<ApiaryHomePage> {
     );
     if (name == null) return;
     final apiary = await widget.repository.createApiary(name);
-    setState(() {
-      _selectedApiaryId = apiary.id;
-      _apiaries = widget.repository.listApiaries();
-    });
+    setState(() => _selectedApiaryId = apiary.id);
   }
 
-  Future<void> _addHive(int apiaryId) async {
+  Future<void> _addHive(String apiaryId) async {
     final code = await _askForText(
       title: 'Nueva colmena',
       label: 'Código o número',
@@ -91,8 +80,7 @@ class _ApiaryHomePageState extends State<ApiaryHomePage> {
     if (code == null) return;
     try {
       await widget.repository.createHive(apiaryId: apiaryId, code: code);
-      _reload();
-    } on Exception {
+    } on DuplicateHiveCodeException {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -164,8 +152,8 @@ class _ApiaryHomePageState extends State<ApiaryHomePage> {
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<List<Apiary>>(
-      future: _apiaries,
+    return StreamBuilder<List<Apiary>>(
+      stream: _apiaries,
       builder: (context, snapshot) {
         if (snapshot.hasError) return _StartupError(error: snapshot.error);
         if (!snapshot.hasData) {
@@ -252,8 +240,8 @@ class _ApiaryContent extends StatelessWidget {
           activeHive == null ? 'Nueva colmena' : 'Finalizar revisión',
         ),
       ),
-      body: FutureBuilder<List<Hive>>(
-        future: repository.listHives(apiary.id),
+      body: StreamBuilder<List<Hive>>(
+        stream: repository.watchHives(apiary.id),
         builder: (context, snapshot) {
           if (!snapshot.hasData) {
             return const Center(child: CircularProgressIndicator());
@@ -316,7 +304,7 @@ class _EmptyApiaries extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             const Text(
-              'La información se guarda en SQLite en este dispositivo, incluso sin internet.',
+              'La información se guarda en este dispositivo, incluso sin internet.',
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 20),
@@ -353,7 +341,7 @@ class _StatusCard extends StatelessWidget {
           Expanded(
             child: Text(
               activeHive == null
-                  ? 'Modo campo\nSQLite local activo.'
+                  ? 'Modo campo\nGuardado local, sin conexión.'
                   : 'Revisión en curso\nColmena ${activeHive!.code}',
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
@@ -380,6 +368,12 @@ class _HiveCard extends StatelessWidget {
       HiveCondition.i => 'I · fuerte',
       HiveCondition.ii => 'II · atención',
       HiveCondition.iii => 'III · crítica',
+      null => 'Sin revisar',
+    };
+    final queen = switch (hive.queenSeen) {
+      true => 'Reina vista',
+      false => 'Reina no vista',
+      null => 'Reina sin registrar',
     };
     return Card(
       child: ListTile(
@@ -389,7 +383,7 @@ class _HiveCard extends StatelessWidget {
           style: const TextStyle(fontWeight: FontWeight.w700),
         ),
         subtitle: Text(
-          '$condition\nReina ${hive.queenSeen ? 'vista' : 'no vista'} · ${hive.pendingTasks} tarea${hive.pendingTasks == 1 ? '' : 's'}',
+          '$condition\n$queen · ${hive.pendingTasks} tarea${hive.pendingTasks == 1 ? '' : 's'}',
         ),
         trailing: active
             ? const Icon(Icons.timer_outlined)

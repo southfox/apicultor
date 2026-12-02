@@ -2,15 +2,9 @@
 
 Cuaderno de campo apícola offline-first para Android, iPhone y web (Flutter).
 
-## Getting Started
+## Desarrollo
 
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
-
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+- Plataformas: Android, iOS y web. Datos locales con [PowerSync](https://www.powersync.com) (SQLite); la sincronización con Supabase llega en el hito M2.
+- Web: los archivos `web/powersync_*.worker.js` y `web/sqlite3.wasm` vienen de `dart run powersync:setup_web`; regenerarlos al actualizar PowerSync.
+- Tests en macOS: `brew install sqlite` y `./tool/fetch_powersync_core.sh`, luego `flutter test`.
+- Tareas y hitos: https://github.com/users/southfox/projects/7

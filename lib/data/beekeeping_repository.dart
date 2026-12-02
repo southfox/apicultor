@@ -1,152 +1,120 @@
-import 'dart:io';
-
+import 'package:apicultor/data/schema.dart';
 import 'package:apicultor/domain/beekeeping_models.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
-import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:powersync/powersync.dart';
 
+/// Offline-first store. Every write goes to local SQLite first; PowerSync
+/// queues it for upload once a backend connection exists.
 class BeekeepingRepository {
-  BeekeepingRepository._(this._database);
+  BeekeepingRepository(this.database);
 
-  final Database _database;
+  final PowerSyncDatabase database;
 
   static Future<BeekeepingRepository> open() async {
-    if (Platform.isLinux || Platform.isWindows) {
-      sqfliteFfiInit();
-      databaseFactory = databaseFactoryFfi;
+    final String dbPath;
+    if (kIsWeb) {
+      dbPath = 'apicultor.db';
+    } else {
+      final directory = await getApplicationSupportDirectory();
+      dbPath = path.join(directory.path, 'apicultor.db');
     }
-    final directory = await getApplicationSupportDirectory();
-    final database = await openDatabase(
-      path.join(directory.path, 'apicultor.sqlite'),
-      version: 1,
-      onCreate: (db, version) async {
-        await db.execute('''
-          CREATE TABLE apiaries(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            created_at TEXT NOT NULL
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE hives(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            apiary_id INTEGER NOT NULL REFERENCES apiaries(id),
-            code TEXT NOT NULL,
-            condition TEXT NOT NULL DEFAULT 'ii',
-            queen_seen INTEGER NOT NULL DEFAULT 0,
-            pending_tasks INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            UNIQUE(apiary_id, code)
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE inspections(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            hive_id INTEGER NOT NULL REFERENCES hives(id),
-            started_at TEXT NOT NULL,
-            finished_at TEXT NOT NULL,
-            condition TEXT NOT NULL,
-            queen_seen INTEGER NOT NULL,
-            created_at TEXT NOT NULL
-          )
-        ''');
-      },
-    );
-    return BeekeepingRepository._(database);
+    final database = PowerSyncDatabase(schema: schema, path: dbPath);
+    await database.initialize();
+    return BeekeepingRepository(database);
   }
 
-  static Future<BeekeepingRepository> openForTest(Database database) async {
-    await database.execute('''
-      CREATE TABLE apiaries(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at TEXT NOT NULL)
-    ''');
-    await database.execute('''
-      CREATE TABLE hives(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        apiary_id INTEGER NOT NULL,
-        code TEXT NOT NULL,
-        condition TEXT NOT NULL DEFAULT 'ii',
-        queen_seen INTEGER NOT NULL DEFAULT 0,
-        pending_tasks INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        UNIQUE(apiary_id, code)
-      )
-    ''');
-    await database.execute('''
-      CREATE TABLE inspections(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        hive_id INTEGER NOT NULL,
-        started_at TEXT NOT NULL,
-        finished_at TEXT NOT NULL,
-        condition TEXT NOT NULL,
-        queen_seen INTEGER NOT NULL,
-        created_at TEXT NOT NULL
-      )
-    ''');
-    return BeekeepingRepository._(database);
-  }
+  static String _now() => DateTime.now().toUtc().toIso8601String();
 
-  Future<List<Apiary>> listApiaries() async {
-    final rows = await _database.query(
-      'apiaries',
-      orderBy: 'name COLLATE NOCASE',
-    );
-    return rows.map(Apiary.fromMap).toList();
-  }
+  Stream<List<Apiary>> watchApiaries() => database
+      .watch('SELECT * FROM apiaries ORDER BY name COLLATE NOCASE')
+      .map((rows) => rows.map(Apiary.fromRow).toList());
+
+  Future<List<Apiary>> listApiaries() => watchApiaries().first;
 
   Future<Apiary> createApiary(String name) async {
-    final createdAt = DateTime.now().toUtc();
-    final id = await _database.insert('apiaries', {
-      'name': name.trim(),
-      'created_at': createdAt.toIso8601String(),
-    });
-    return Apiary(id: id, name: name.trim(), createdAt: createdAt);
-  }
-
-  Future<List<Hive>> listHives(int apiaryId) async {
-    final rows = await _database.query(
-      'hives',
-      where: 'apiary_id = ?',
-      whereArgs: [apiaryId],
-      orderBy: 'code COLLATE NOCASE',
+    final now = _now();
+    final row = await database.execute(
+      'INSERT INTO apiaries(id, name, created_at, updated_at) '
+      'VALUES (uuid(), ?, ?, ?) RETURNING *',
+      [name.trim(), now, now],
     );
-    return rows.map(Hive.fromMap).toList();
+    return Apiary.fromRow(row.single);
   }
 
-  Future<Hive> createHive({required int apiaryId, required String code}) async {
-    final id = await _database.insert('hives', {
-      'apiary_id': apiaryId,
-      'code': code.trim(),
-      'condition': HiveCondition.ii.name,
-      'queen_seen': 0,
-      'pending_tasks': 0,
-      'created_at': DateTime.now().toUtc().toIso8601String(),
+  static String _hivesQuery(String where) => '''
+    SELECT h.id, h.apiary_id, h.code,
+      (SELECT i.condition FROM inspections i
+         WHERE i.hive_id = h.id ORDER BY i.started_at DESC LIMIT 1)
+        AS condition,
+      (SELECT i.queen_seen FROM inspections i
+         WHERE i.hive_id = h.id ORDER BY i.started_at DESC LIMIT 1)
+        AS queen_seen,
+      (SELECT count(*) FROM tasks t
+         WHERE t.hive_id = h.id AND t.status = 'open')
+        AS pending_tasks
+    FROM hives h
+    WHERE $where
+    ORDER BY h.code COLLATE NOCASE
+  ''';
+
+  Stream<List<Hive>> watchHives(String apiaryId) => database
+      .watch(_hivesQuery('h.apiary_id = ?'), parameters: [apiaryId])
+      .map((rows) => rows.map(Hive.fromRow).toList());
+
+  Future<List<Hive>> listHives(String apiaryId) => watchHives(apiaryId).first;
+
+  /// Throws [DuplicateHiveCodeException] if the apiary already has [code].
+  Future<Hive> createHive({
+    required String apiaryId,
+    required String code,
+  }) async {
+    final trimmed = code.trim();
+    final id = await database.writeTransaction((tx) async {
+      final existing = await tx.getOptional(
+        'SELECT id FROM hives WHERE apiary_id = ? AND code = ? COLLATE NOCASE',
+        [apiaryId, trimmed],
+      );
+      if (existing != null) throw DuplicateHiveCodeException(trimmed);
+      final now = _now();
+      final row = await tx.execute(
+        'INSERT INTO hives(id, apiary_id, code, created_at, updated_at) '
+        'VALUES (uuid(), ?, ?, ?, ?) RETURNING id',
+        [apiaryId, trimmed, now, now],
+      );
+      return row.single['id']! as String;
     });
-    return Hive(
-      id: id,
-      apiaryId: apiaryId,
-      code: code.trim(),
-      condition: HiveCondition.ii,
-      queenSeen: false,
-      pendingTasks: 0,
+    final row = await database.get(
+      _hivesQuery('h.id = ?'),
+      [id],
     );
+    return Hive.fromRow(row);
   }
 
+  /// Records a finished inspection. Inspections are never overwritten; the
+  /// hive's current state is read from the latest one.
   Future<void> finishInspection({
     required Hive hive,
     required DateTime startedAt,
     required DateTime finishedAt,
+    HiveCondition? condition,
+    bool? queenSeen,
   }) async {
-    await _database.transaction((transaction) async {
-      await transaction.insert('inspections', {
-        'hive_id': hive.id,
-        'started_at': startedAt.toUtc().toIso8601String(),
-        'finished_at': finishedAt.toUtc().toIso8601String(),
-        'condition': hive.condition.name,
-        'queen_seen': hive.queenSeen ? 1 : 0,
-        'created_at': DateTime.now().toUtc().toIso8601String(),
-      });
-    });
+    await database.execute(
+      'INSERT INTO inspections'
+      '(id, hive_id, started_at, finished_at, condition, queen_seen, created_at) '
+      'VALUES (uuid(), ?, ?, ?, ?, ?, ?)',
+      [
+        hive.id,
+        startedAt.toUtc().toIso8601String(),
+        finishedAt.toUtc().toIso8601String(),
+        condition?.name,
+        queenSeen == null ? null : (queenSeen ? 1 : 0),
+        _now(),
+      ],
+    );
   }
 
-  Future<void> close() => _database.close();
+  Future<void> close() => database.close();
 }
