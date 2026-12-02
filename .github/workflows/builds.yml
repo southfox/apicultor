@@ -1,0 +1,126 @@
+name: Builds
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: builds-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    uses: ./.github/workflows/flutter-tests.yml
+    with:
+      continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+
+  build:
+    name: Build
+    needs: test
+    if: needs.test.outputs.passed == 'true'
+    uses: ./.github/workflows/flutter-builds.yml
+    with:
+      ref: ${{ github.sha }}
+      retention-days: 30
+
+  summary:
+    name: Summary
+    needs: [test, build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Report results
+        id: report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          TESTS_PASSED: ${{ needs.test.outputs.passed }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          jobs="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name != "Summary") | [.id, .name, (.conclusion // .status)] | @tsv')"
+          artifacts="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | [.name, .id] | @tsv')"
+          built=0
+          rows=""
+          while IFS=$'\t' read -r id name result; do
+            [[ -z "$id" ]] && continue
+            icon="✅"
+            detail=""
+            case "$result" in
+              success)
+                if [[ "$name" =~ Build\ (Android|iOS|web)$ ]]; then
+                  built=$((built + 1))
+                  platform="$(echo "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
+                  artifact_id="$(awk -F'\t' -v n="apicultor-$platform" '$1 == n {print $2}' <<< "$artifacts")"
+                  case "$platform" in
+                    android) what="APK, installs on any Android device" ;;
+                    ios) what="Simulator app (unzip, drag onto a booted simulator)" ;;
+                    web) what="Static site (serve the folder)" ;;
+                  esac
+                  if [[ -n "$artifact_id" ]]; then
+                    detail="[Download]($RUN_URL/artifacts/$artifact_id): $what"
+                  else
+                    detail="$what"
+                  fi
+                fi
+                ;;
+              skipped) icon="⏭️" ;;
+              *)
+                notes="$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '[.[] | select(.annotation_level == "failure") | .message] | join(" ")' 2>/dev/null || true)"
+                if [[ "$notes" == *"not acquired by Runner"* ]]; then
+                  icon="⚠️"
+                  detail="No GitHub macOS runner was available (capacity). Re-run this job later."
+                else
+                  icon="❌"
+                  detail="$(echo "${notes:-See the job log.}" | tr '\n|' '  ' | cut -c1-300)"
+                fi
+                echo "::warning title=$name::$detail"
+                ;;
+            esac
+            rows+="| $icon $name | $result | $detail |"$'\n'
+          done <<< "$jobs"
+
+          if [[ "$TESTS_PASSED" != "true" ]]; then
+            title="⚠️ Builds for main: nothing built (tests did not pass)"
+          elif (( built == 3 )); then
+            title="📦 Builds for main ready: Android, iOS and web"
+          else
+            title="⚠️ Builds for main: $built of 3 platforms built"
+          fi
+          {
+            echo "### $title"
+            echo
+            echo "| Job | Result | Details |"
+            echo "| --- | --- | --- |"
+            printf "%s" "$rows"
+            echo
+            echo "Built from \`${SHA:0:7}\`. Downloads stay available for 30 days. [Workflow run]($RUN_URL)"
+          } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on merged PR and linked issues
+        if: always() && steps.report.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/post-comments.py --repo "${{ github.repository }}" --sha "${{ github.sha }}" --marker "builds-${{ github.sha }}" --body-file comment.md

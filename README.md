@@ -1,16 +1,10 @@
 # apicultor
 
-A new Flutter project.
+Cuaderno de campo apícola offline-first para Android, iPhone y web (Flutter).
 
-## Getting Started
+## Flujo de trabajo
 
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
-
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+- Cada tarea es un issue del [proyecto](https://github.com/users/southfox/projects/7); la rama se llama `<issue>-<descripción>` y nunca se empuja a `main`.
+- Al empujar una rama, CI abre o actualiza su pull request hacia `main` (`[no-pr]` en el último commit lo evita), corre `flutter analyze`, los tests y las builds de Android, iOS y web, y comenta el resultado en el PR y sus issues.
+- Si todo pasa, el PR se fusiona solo y cierra sus issues (la etiqueta `no-automerge` lo impide). Los PR que cambian `.github/workflows/` se fusionan a mano.
+- Después de cada merge en `main`, el workflow *Builds* genera un APK de Android, una app para el simulador de iOS y el sitio web, y deja los enlaces en el PR y sus issues.

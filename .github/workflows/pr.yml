@@ -1,0 +1,216 @@
+name: PR
+
+on:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pull-request:
+    name: Pull request
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
+    outputs:
+      number: ${{ steps.open.outputs.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts
+            .github/pull_request_template.md
+
+      - name: Open or update
+        id: open
+        env:
+          GH_TOKEN: ${{ secrets.AUTO_PR_TOKEN || github.token }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+        run: python3 .github/scripts/auto-pr.py open --repo "${{ github.repository }}" --branch "${{ github.ref_name }}" --base main
+
+  test:
+    name: Tests
+    needs: pull-request
+    if: ${{ !cancelled() && github.event.deleted != true }}
+    uses: ./.github/workflows/flutter-tests.yml
+    with:
+      pr-number: ${{ needs.pull-request.outputs.number }}
+      continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+
+  scripts:
+    name: Script tests
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+      - name: Run script tests
+        run: |
+          if [[ -d .github/scripts/tests ]]; then
+            python3 -m unittest discover -s .github/scripts/tests -v
+          fi
+
+  build:
+    name: Build
+    needs: test
+    if: needs.test.outputs.passed == 'true'
+    uses: ./.github/workflows/flutter-builds.yml
+    with:
+      retention-days: 7
+
+  result:
+    name: Result
+    needs: [pull-request, test, scripts, build]
+    if: ${{ !cancelled() && github.event.deleted != true }}
+    runs-on: ubuntu-latest
+    outputs:
+      merge-ready: ${{ steps.evaluate.outputs.merge-ready }}
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Evaluate jobs
+        id: evaluate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          TESTS_PASSED: ${{ needs.test.outputs.passed }}
+          PR_RESULT: ${{ needs.pull-request.result }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          jobs="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name != "Result" and .name != "Auto-merge") | [.id, .name, (.conclusion // .status)] | @tsv')"
+          capacity=0
+          failures=0
+          rows=""
+          while IFS=$'\t' read -r id name result; do
+            [[ -z "$id" || "$result" == "skipped" ]] && continue
+            icon="✅"
+            detail=""
+            case "$result" in
+              failure|cancelled|timed_out)
+                notes="$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '[.[] | select(.annotation_level == "failure") | .message] | join(" ")' 2>/dev/null || true)"
+                if [[ "$notes" == *"not acquired by Runner"* ]]; then
+                  capacity=$((capacity + 1))
+                  icon="⚠️"
+                  detail="No GitHub macOS runner was available (capacity). Re-run this job later."
+                  echo "::warning title=$name::$detail"
+                else
+                  failures=$((failures + 1))
+                  icon="❌"
+                  detail="$(echo "${notes:-See the job log.}" | tr '\n|' '  ' | cut -c1-300)"
+                  echo "::error title=$name::$detail"
+                fi
+                ;;
+            esac
+            rows+="| $icon $name | $result | $detail |"$'\n'
+          done <<< "$jobs"
+
+          if [[ "$PR_RESULT" != "success" ]]; then
+            failures=$((failures + 1))
+            rows+="| ❌ Pull request | $PR_RESULT | Could not open or update the pull request. |"$'\n'
+          fi
+          if [[ "$TESTS_PASSED" != "true" ]]; then
+            failures=$((failures + 1))
+            rows+="| ❌ Analyze and unit tests | failed | Builds were skipped because analysis or tests did not pass. |"$'\n'
+            echo "::error title=Tests::flutter analyze or flutter test did not pass."
+          fi
+
+          if (( failures > 0 )); then
+            title="❌ PR checks failed"
+          elif (( capacity > 0 )); then
+            title="⚠️ PR checks passed with warnings"
+          else
+            title="✅ PR checks passed"
+          fi
+          {
+            echo "### $title"
+            echo
+            echo "| Job | Result | Details |"
+            echo "| --- | --- | --- |"
+            printf "%s" "$rows"
+            echo
+            echo "Builds (Android APK, iOS simulator app, web) are attached to the [workflow run]($RUN_URL) for 7 days."
+            echo
+            echo "Commit \`${SHA:0:7}\` · [Workflow run]($RUN_URL)"
+          } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          echo "failures=$failures" >> "$GITHUB_OUTPUT"
+          if (( failures == 0 && capacity == 0 )); then
+            echo "merge-ready=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "merge-ready=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Comment on PR and linked issues
+        if: always() && steps.evaluate.outcome == 'success' && needs.pull-request.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/post-comments.py --repo "${{ github.repository }}" --pr "${{ needs.pull-request.outputs.number }}" --marker pr-checks --body-file comment.md
+
+      - name: Fill the Testing section
+        if: always() && steps.evaluate.outcome == 'success' && needs.pull-request.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/auto-pr.py testing --repo "${{ github.repository }}" --pr "${{ needs.pull-request.outputs.number }}" --run-id "${{ github.run_id }}" --attempt "${{ github.run_attempt }}" || echo "::warning title=Auto PR::Could not update the Testing section."
+
+      - name: Fail on real failures
+        if: steps.evaluate.outputs.failures != '0'
+        run: exit 1
+
+  auto-merge:
+    name: Auto-merge
+    needs: [pull-request, result]
+    if: ${{ !cancelled() && needs.result.outputs.merge-ready == 'success' && needs.pull-request.outputs.number != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Merge when everything passed
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.pull-request.outputs.number }}
+        run: |
+          python3 .github/scripts/auto-merge.py --repo "${{ github.repository }}" --pr "$PR" --own-result success --base main
+          echo "merged=$(gh api "repos/${{ github.repository }}/pulls/$PR" --jq .merged)" >> "$GITHUB_OUTPUT"
+
+      - name: Start the builds for main
+        if: steps.merge.outputs.merged == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run builds.yml --repo "${{ github.repository }}" --ref main
