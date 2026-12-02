@@ -44,3 +44,6 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# PowerSync extension for host tests (tool/fetch_powersync_core.sh)
+/libpowersync.dylib
