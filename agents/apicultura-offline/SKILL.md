@@ -1,11 +1,11 @@
 ---
 name: apicultura-offline
-description: "Diseña y desarrolla una plataforma apícola multiplataforma y offline-first: registro de colmenas, inspecciones, voz, sanidad y sincronización. Úsala al planificar, implementar o revisar este producto."
+description: "Diseña y desarrolla una app apícola móvil (Android, iPhone y navegador) y offline-first: registro de colmenas, inspecciones, voz, sanidad y sincronización. Úsala al planificar, implementar o revisar este producto."
 ---
 
 # Apicultura Offline
 
-Construye un cuaderno de campo apícola confiable sin conexión para teléfonos, relojes y equipos de escritorio. Prioriza registrar una inspección rápidamente, con datos estructurados, trazabilidad y sincronización posterior.
+Construye un cuaderno de campo apícola confiable sin conexión para teléfonos Android e iPhone, con acceso también desde el navegador. Prioriza registrar una inspección rápidamente, con datos estructurados, trazabilidad y sincronización posterior.
 
 ## Principios de producto
 
@@ -18,7 +18,7 @@ Construye un cuaderno de campo apícola confiable sin conexión para teléfonos,
 
 ## Plataformas
 
-Propón Flutter/Dart como base compartida para iOS, Android, macOS, Windows y Linux. Mantén adaptadores nativos para GPS, clima, micrófono, reconocimiento de voz, cámara, QR/NFC y conectividad. El teléfono realiza las operaciones complejas; Apple Watch y Wear OS ofrecen comandos breves, consulta de tareas e inicio/fin de inspecciones.
+Flutter/Dart con tres destinos: Android, iOS (iPhone) y web. El teléfono es la herramienta de campo; el navegador sirve para consultar y administrar. No hay versiones de escritorio nativas ni de reloj. Mantén adaptadores nativos para GPS, clima, micrófono, reconocimiento de voz, cámara, QR/NFC y conectividad.
 
 No supongas reconocimiento de voz offline universal: comprueba la capacidad del dispositivo, ofrece formulario rápido y permite dictado online solo con consentimiento. No mantengas escucha continua.
 

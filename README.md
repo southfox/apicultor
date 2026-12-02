@@ -1,6 +1,6 @@
 # apicultor
 
-A new Flutter project.
+Cuaderno de campo apícola offline-first para Android, iPhone y web (Flutter).
 
 ## Getting Started
 
